@@ -1,0 +1,637 @@
+2️⃣ Общая архитектура (слоёвая)
+my_project/
+├─ app/                     # основной код
+│   ├─ api/                 # роутеры (endpoints)
+│   │   ├─ v1/              # версия API
+│   │   │   ├─ endpoints/   # файлы с роутерами (users.py, items.py …)
+│   │   │   └─ __init__.py
+│   │   └─ __init__.py
+│   ├─ core/                # бизнес‑логика (services)
+│   │   ├─ services/        # отдельные сервисы (user_service.py …)
+│   │   └─ __init__.py
+│   ├─ db/                  # работа с БД
+│   │   ├─ models/          # SQLAlchemy‑модели
+│   │   ├─ session.py       # async engine + session maker
+│   │   ├─ migrations/      # alembic (тут отдельный каталог)
+│   │   └─ __init__.py
+│   ├─ schemas/             # Pydantic‑схемы (DTO)
+│   ├─ deps/                # зависимости (DI) – auth, DB, config
+│   ├─ config.py            # Pydantic Settings (env‑переменные)
+│   ├─ security.py          # JWT utils, password hashing
+│   └─ main.py              # точка входа FastAPI
+├─ tests/                   # тесты
+│   ├─ api/
+│   ├─ unit/
+│   └─ conftest.py
+├─ Dockerfile
+├─ docker-compose.yml
+├─ alembic.ini
+├─ pyproject.toml / requirements.txt
+└─ README.md
+
+Почему так?
+Слой	Что здесь живёт	Принцип
+api	роутеры (APIRouter) – только “внешняя” часть, вызовы сервисов	Чистый контроль доступа, валидация запросов через схемы
+core/services	бизнес‑логика: создание пользователя, расчёты, внешние API	Позволяет переиспользовать код в разных роутерах и в фоновых задачах
+db/models	ORM‑модели	Отделяют структуру БД от бизнес‑логики
+schemas	Pydantic‑модели для запросов/ответов	Защищают от “маскировки” полей, автоматическое OpenAPI
+deps	FastAPI‑зависимости (session, current_user, settings)	Единственная точка создания/уничтожения ресурсов
+config	BaseSettings – все env‑переменные в одном месте	Удобно менять конфигурацию без кода
+security	JWT, хэширование паролей	Centralized security utilities
+tests	Юнит‑ и интеграционные тесты	Параллельное развитие без риска поломки
+
+
+3️⃣ Минимальный «рабочий» скелет
+3.1 app/config.py
+
+============================
+# app/config.py
+from pydantic import BaseSettings, Field, PostgresDsn
+
+class Settings(BaseSettings):
+    # Общие настройки
+    APP_NAME: str = "My FastAPI Project"
+    DEBUG: bool = False
+
+    # База данных
+    DATABASE_URL: PostgresDsn = Field(..., env="DATABASE_URL")
+
+    # JWT
+    JWT_SECRET_KEY: str = Field(..., env="JWT_SECRET_KEY")
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 1 день
+
+    class Config:
+        env_file = ".env"
+        env_file_encoding = "utf-8"
+
+settings = Settings()
+==============================
+
+Примечание: .env выглядит так
+
+DATABASE_URL=postgresql+asyncpg://user:pass@db:5432/mydb
+JWT_SECRET_KEY=super-secret-key-CHANGE_ME
+DEBUG=True
+
+3.2 app/db/session.py
+======================================
+# app/db/session.py
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+from app.config import settings
+
+engine = create_async_engine(
+    settings.DATABASE_URL,
+    echo=settings.DEBUG,
+    future=True,
+)
+
+AsyncSessionLocal = sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+)
+
+# Dependency, used by FastAPI routes
+async def get_db() -> AsyncSession:
+    async with AsyncSessionLocal() as session:
+        yield session
+
+====================================
+
+3.3 app/db/models/user.py
+
+=======================================
+# app/db/models/user.py
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, func
+from sqlalchemy.orm import relationship
+from app.db.base import Base   # будет объявлен в base.py
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String, unique=True, index=True, nullable=False)
+    hashed_password = Column(String, nullable=False)
+    is_active = Column(Boolean, default=True)
+    is_superuser = Column(Boolean, default=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+===========================================
+
+3.4 app/db/base.py
+
+==========================================
+# app/db/base.py
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+==========================================
+
+3.5 app/schemas/user.py
+
+============================================
+# app/schemas/user.py
+from pydantic import BaseModel, EmailStr, Field
+from datetime import datetime
+
+class UserBase(BaseModel):
+    email: EmailStr
+
+class UserCreate(UserBase):
+    password: str = Field(..., min_length=8)
+
+class UserRead(UserBase):
+    id: int
+    is_active: bool
+    is_superuser: bool
+    created_at: datetime
+
+    class Config:
+        orm_mode = True
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+=======================================================
+
+3.6 app/security.py
+
+===================================================
+# app/security.py
+from passlib.context import CryptContext
+from datetime import datetime, timedelta
+from jose import JWTError, jwt
+from typing import Optional
+from app.config import settings
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def verify_password(plain: str, hashed: str) -> bool:
+    return pwd_context.verify(plain, hashed)
+
+def get_password_hash(password: str) -> str:
+    return pwd_context.hash(password)
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+    to_encode = data.copy()
+    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    return encoded_jwt
+
+def decode_access_token(token: str) -> dict:
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+        return payload
+    except JWTError:
+        raise
+===================================================
+
+3.7 app/deps/auth.py
+
+===============================================
+# app/deps/auth.py
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.db.session import get_db
+from app.db.models.user import User
+from app.security import decode_access_token
+from app.schemas.user import Token
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+async def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_db)
+) -> User:
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = decode_access_token(token)
+        email: str = payload.get("sub")
+        if email is None:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+
+    # Получаем пользователя из БД
+    result = await db.execute(
+        """SELECT * FROM users WHERE email = :email""",
+        {"email": email}
+    )
+    user = result.fetchone()
+    if user is None:
+        raise credentials_exception
+    return user
+================================================
+
+3.8 app/api/v1/endpoints/auth.py
+
+==============================================
+# app/api/v1/endpoints/auth.py
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.schemas.user import UserCreate, UserRead, Token
+from app.db.models.user import User
+from app.db.session import get_db
+from app.security import verify_password, get_password_hash, create_access_token
+from datetime import timedelta
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+@router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
+async def register_user(user_in: UserCreate, db: AsyncSession = Depends(get_db)):
+    # Проверяем, нет ли уже пользователя
+    result = await db.execute(
+        """SELECT id FROM users WHERE email = :email""",
+        {"email": user_in.email}
+    )
+    if result.fetchone():
+        raise HTTPException(status_code=400, detail="Email already registered")
+    # Хешируем пароль и создаём запись
+    new_user = User(
+        email=user_in.email,
+        hashed_password=get_password_hash(user_in.password)
+    )
+    db.add(new_user)
+    await db.commit()
+    await db.refresh(new_user)
+    return new_user
+
+@router.post("/login", response_model=Token)
+async def login_user(form_data: UserCreate, db: AsyncSession = Depends(get_db)):
+    # Получаем пользователя
+    result = await db.execute(
+        """SELECT * FROM users WHERE email = :email""",
+        {"email": form_data.email}
+    )
+    user_row = result.fetchone()
+    if not user_row:
+        raise HTTPException(status_code=400, detail="Incorrect email or password")
+    user: User = user_row[0]  # row returns tuple (User,)
+    if not verify_password(form_data.password, user.hashed_password):
+        raise HTTPException(status_code=400, detail="Incorrect email or password")
+    access_token = create_access_token({"sub": user.email})
+    return Token(access_token=access_token)
+==============================================
+Важно: Для реального продакшна вы, вероятнее всего, захотите использовать OAuth2PasswordRequestForm (form‑encoded) вместо собственного UserCreate. Я оставил так для простоты.
+
+
+3.9 app/api/v1/endpoints/users.py
+
+================================================
+# app/api/v1/endpoints/users.py
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import List
+from app.schemas.user import UserRead
+from app.db.models.user import User
+from app.deps.auth import get_current_user
+from app.db.session import get_db
+
+router = APIRouter(prefix="/users", tags=["users"])
+
+@router.get("/", response_model=List[UserRead])
+async def list_users(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    # Можно добавить check на is_superuser
+    result = await db.execute("""SELECT * FROM users""")
+    users = result.scalars().all()
+    return users
+
+@router.get("/me", response_model=UserRead)
+async def read_me(current_user: User = Depends(get_current_user)):
+    return current_user
+================================================
+
+3.10 app/api/v1/__init__.py
+
+=================================================
+# app/api/v1/__init__.py
+from fastapi import APIRouter
+from .endpoints import auth, users
+
+api_router = APIRouter()
+api_router.include_router(auth.router)
+api_router.include_router(users.router)
+===============================================
+
+3.11 app/main.py
+=============================================
+# app/main.py
+import uvicorn
+from fastapi import FastAPI
+from app.api.v1 import api_router
+from app.config import settings
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title=settings.APP_NAME,
+        debug=settings.DEBUG,
+        openapi_url="/openapi.json",
+        docs_url="/docs",
+        redoc_url="/redoc",
+    )
+    app.include_router(api_router, prefix="/api/v1")
+    return app
+
+app = create_app()
+
+if __name__ == "__main__":
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=settings.DEBUG)
+================================================
+
+4️⃣ Миграции с Alembic
+FastAPI + SQLAlchemy + async – миграций обычно делают через обычный (sync) Alembic, а в env.py включают target_metadata = Base.metadata. Пример минимальной конфигурации:
+===========================================
+# alembic.ini
+[alembic]
+script_location = app/db/migrations
+sqlalchemy.url = postgresql+psycopg2://user:pass@localhost/mydb
+=============================================
+
+В app/db/migrations/env.py:
+
+===============================================
+from logging.config import fileConfig
+from sqlalchemy import engine_from_config
+from sqlalchemy import pool
+from alembic import context
+from app.db.base import Base  # <-- ваша Base
+
+# this is the Alembic Config object
+config = context.config
+
+# Interpret the config file for Python logging.
+if config.config_file_name is not None:
+    fileConfig(config.config_file_name)
+
+target_metadata = Base.metadata
+
+def run_migrations_offline():
+    url = config.get_main_option("sqlalchemy.url")
+    context.configure(url=url, target_metadata=target_metadata, literal_binds=True)
+    with context.begin_transaction():
+        context.run_migrations()
+
+def run_migrations_online():
+    connectable = engine_from_config(
+        config.get_section(config.config_ini_section),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+    with connectable.connect() as connection:
+        context.configure(connection=connection, target_metadata=target_metadata)
+        with context.begin_transaction():
+            context.run_migrations()
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()
+===========================================
+
+Команды:
+
+===================================
+alembic revision --autogenerate -m "create users table"
+alembic upgrade head
+====================================
+
+
+5️⃣ Docker + docker‑compose
+
+Dockerfile
+========================================================
+# syntax=docker/dockerfile:1
+FROM python:3.12-slim
+
+# Уменьшаем слой с системными зависимостями
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libpq-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Кешируем зависимости
+COPY pyproject.toml poetry.lock ./
+RUN pip install --upgrade pip && \
+    pip install poetry && \
+    poetry export -f requirements.txt --output requirements.txt && \
+    pip install -r requirements.txt
+
+COPY . .
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+==========================================================
+
+Замечание: Если вы используете poetry вместо pip, замените соответствующие строки. Главное, в образе присутствует uvicorn.
+
+
+docker-compose.yml
+==================================================
+version: "3.9"
+
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: myuser
+      POSTGRES_PASSWORD: mypass
+      POSTGRES_DB: mydb
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  api:
+    build: .
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://myuser:mypass@db:5432/mydb
+    depends_on:
+      - db
+    ports:
+      - "8000:8000"
+    command: >
+      bash -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+volumes:
+  pg_data:
+===============================================
+
+Запуск:
+
+
+docker compose up --build
+
+
+При первом старте Alembic выполнит миграции, затем FastAPI будет доступен по http://localhost:8000/docs.
+
+
+6️⃣ Тесты (pytest + httpx)
+
+tests/conftest.py
+================================================
+import asyncio
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine, AsyncSession
+from sqlalchemy.orm import sessionmaker
+
+from app.main import app
+from app.db.base import Base
+from app.config import settings
+
+SQLALCHEMY_TEST_DATABASE_URL = "postgresql+asyncpg://test_user:test_pass@localhost:5432/test_db"
+
+engine = create_async_engine(SQLALCHEMY_TEST_DATABASE_URL, future=True, echo=False)
+AsyncSessionLocal = sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+@pytest.fixture(scope="session")
+def event_loop():
+    """Create an instance of the event loop for the whole test session."""
+    loop = asyncio.get_event_loop_policy().new_event_loop()
+    yield loop
+    loop.close()
+
+@pytest.fixture(scope="session", autouse=True)
+async def prepare_database():
+    # Создать схему заново для каждого сеанса
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    # optional: drop after tests
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+
+@pytest.fixture
+async def db_session():
+    async with AsyncSessionLocal() as session:
+        yield session
+
+@pytest.fixture
+async def client(db_session):
+    # Переписываем зависимость get_db, чтобы использовать тестовый сессия
+    async def get_test_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = get_test_db
+    async with AsyncClient(app=app, base_url="http://test") as c:
+        yield c
+==================================================
+
+Пример теста tests/api/test_auth.py
+
+========================================================
+import pytest
+from app.schemas.user import UserCreate
+
+@pytest.mark.asyncio
+async def test_register_and_login(client):
+    # Регистрация
+    payload = {"email": "test@example.com", "password": "strongPass123"}
+    resp = await client.post("/api/v1/auth/register", json=payload)
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["email"] == payload["email"]
+    assert "id" in data
+
+    # Логин
+    resp = await client.post("/api/v1/auth/login", json=payload)
+    assert resp.status_code == 200
+    token_data = resp.json()
+    assert "access_token" in token_data
+
+    # Доступ к защищенному ресурсу
+    headers = {"Authorization": f"Bearer {token_data['access_token']}"}
+    resp = await client.get("/api/v1/users/me", headers=headers)
+    assert resp.status_code == 200
+    me = resp.json()
+    assert me["email"] == payload["email"]
+=============================================
+
+Запуск:
+
+pytest -s
+
+
+7️⃣ Расширения / Следующие шаги
+Что	                                Как добавить
+Платёжные интеграции	      Сервисный слой + webhook эндпоинты.
+Фоновые задачи	                BackgroundTasks (для простых задач) или Celery + Redis + FastAPI Celery integration.
+WebSocket	                     fastapi.WebSocket + Broadcast (Redis) для чатов, push‑уведомлений.
+Кеш	                            aioredis + зависимость get_redis.
+Документация API	            Автогенерация через OpenAPI уже есть, можно добавить fastapi-versioning.
+Rate limiting                	slowapi или fastapi-limiter (Redis‑бэкэнд).
+Валидация и типы            	Pydantic V2 (если используете Python 3.12+).
+Публичный API‑gateway         	Nginx/Traefik + JWT‑проверка на уровне gateway.
+CI/CD	                      GitHub Actions: lint (ruff), tests (pytest), build Docker, push в Docker Hub / GitLab Registry.
+Observability	               opentelemetry + Jaeger + Prometheus (fastapi-prometheus).
+Feature flags	              Unleash клиент или LaunchDarkly.
+Многоязычность	                fastapi-i18n + локализационные файлы.
+
+
+8️⃣ Полезные ссылки и ресурсы
+Тема	Ссылка
+FastAPI Docs	https://fastapi.tiangolo.com/
+SQLAlchemy 2.0 (Async)	https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html
+Pydantic V2	https://docs.pydantic.dev/latest/
+Alembic	https://alembic.sqlalchemy.org/en/latest/
+FastAPI Users (готовый auth)	https://fastapi-users.github.io/fastapi-users/
+Testing FastAPI	https://fastapi.tiangolo.com/tutorial/testing/
+Dockerizing FastAPI	https://fastapi.tiangolo.com/deployment/docker/
+OpenAPI & Swagger UI	Auto‑generated, доступно по /docs
+FastAPI + Celery	https://github.com/robinhood/faust (для stream) или https://github.com/tiangolo/fastapi/tree/master/examples/celery
+Security Best Practices	https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html
+
+9️⃣ Как начать прямо сейчас?
+Создать репозиторий и git init.
+
+Добавить файлы, которые я привёл выше, в соответствующие каталоги.
+
+Положить в корень pyproject.toml (или requirements.txt). Пример requirements.txt:
+
+fastapi[all]==0.112.0
+uvicorn[standard]==0.30.0
+SQLAlchemy==2.0.34
+asyncpg==0.29.0
+alembic==1.13.1
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+python-dotenv==1.0.1
+
+
+Запустить локально:
+
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+alembic upgrade head      # создаст таблицы
+uvicorn app.main:app --reload
+Перейти в браузер http://127.0.0.1:8000/docs – увидите Swagger UI, где можно протестировать регистрацию и логин.
+
+При желании добавить docker-compose up – получите полностью контейнеризированный стек.
+
+
+10️⃣ Что дальше?
+Сделайте код покрытием тестов (coverage run -m pytest && coverage report).
+
+Настройте GitHub Actions: lint (ruff), type‑checking (pyright), tests, build Docker.
+
+Разделите конфиги: settings.Development, settings.Production (можно через BaseSettings с env_file).
+
+Внедрите структуру репозитория: если проект вырастает, вынесите core, services, adapters в отдельные пакеты.
+
+Проверяйте безопасность: ограничения по длине полей, rate‑limit, строгий CORS, HTTP‑Only cookies (если нужен refresh‑token).
