@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+sqlalchemy>=1.4  # 2.0-style compatible
+alembic
+aiosqlite
+asyncpg
+pydantic
+python-dotenv
+pytest
+pytest-asyncio
+httpx
